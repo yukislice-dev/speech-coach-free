@@ -526,16 +526,9 @@ async function runAnalysis(blob){
     $("status").textContent = asr ? "⏳ AIが聞き取り中…" : "⏳ AIの準備ができしだい、聞き取りを始めます（初回はダウンロードに時間がかかります）…";
     const p = await loadASR();
     $("status").textContent = "⏳ AIが聞き取り中…";
-    const opts = { return_timestamps: "word" };
-    if(x.length/SR > 28){ opts.chunk_length_s = 30; opts.stride_length_s = 5; }
-    const out = await p(x, opts);
-    const dur = x.length/SR;
-    const words = (out.chunks || []).map(c => {
-      const s = c.timestamp[0] ?? 0, e = c.timestamp[1] ?? Math.min(s+0.5, dur);
-      return { Word: c.text.trim(), norm: normWord(c.text), start: s, end: Math.max(e, s+0.05) };
-    }).filter(w => w.norm);
+    const words = await transcribeInPieces(p, x, F);
     if(!words.length) throw new Error("声が聞き取れませんでした。マイクに近づいて、もう一度ためしてください。");
-    analyze(words, F, out.text || "");
+    analyze(words, F, words.map(w=>w.Word).join(" "));
     $("status").textContent = `✅ 判定できました！（処理 ${Math.round((performance.now()-T0)/1000)} 秒）下の結果を見てみましょう。`;
   }catch(e){
     console.error(e);
@@ -545,6 +538,100 @@ async function runAnalysis(blob){
     busy = false;
     $("startRec").disabled = !tokens.length; $("setScript").disabled = false;
   }
+}
+
+
+// =====================================================================
+// ---------- 長い録音を「間」で区切って、少しずつAIに聞かせる ----------
+// （Whisperは長い音声で同じ単語をくり返し出してしまうことがあるため）
+// =====================================================================
+const PIECE_MAX = 20;   // 1つのかたまりの最大秒数
+const PIECE_MIN = 6;    // 区切る場所をさがし始める秒数
+
+function silenceThreshold(F){
+  const sorted = Array.from(F.rms).sort((a,b)=>a-b);
+  const loudTop = sorted[Math.floor(F.n*0.95)] ?? 0;
+  return Math.min(F.noise + 12, loudTop - 20);
+}
+// 10ms ごとの音の大きさから、区切る位置（フレーム番号）を決める
+function splitPieces(F){
+  const thr = silenceThreshold(F), N = F.n, MAXF = PIECE_MAX*100, MINF = PIECE_MIN*100;
+  const cuts = []; let st = -1;                         // 0.25秒以上の無音の真ん中
+  for(let k=0;k<=N;k++){
+    const silent = k < N && F.rms[k] < thr;
+    if(silent){ if(st < 0) st = k; }
+    else{ if(st >= 0 && k - st >= 25) cuts.push({at:(st+k)>>1, len:k-st}); st = -1; }
+  }
+  const pieces = []; let start = 0;
+  while(start < N){
+    if(N - start <= MAXF){ pieces.push([start, N]); break; }
+    const cand = cuts.filter(c => c.at >= start+MINF && c.at <= start+MAXF);
+    let cut;
+    if(cand.length){
+      // できるだけ長く、でも長めの無音で区切る
+      cut = cand.reduce((b,c) => (c.len >= 40 && c.at > b.at) || (b.len < 40 && c.at > b.at) ? c : b).at;
+    }else{
+      // 無音がないときは、15〜20秒の中でいちばん静かなところで区切る
+      cut = start + MAXF; let lo = Infinity;
+      for(let k=start+MAXF-500;k<start+MAXF;k++){ if(F.rms[k] < lo){ lo = F.rms[k]; cut = k; } }
+    }
+    pieces.push([start, cut]); start = cut;
+  }
+  // 声がほとんど入っていないかたまりは聞かせない
+  return pieces.filter(([a,b]) => { let v = 0; for(let k=a;k<b;k++) if(F.rms[k] >= thr) v++; return v >= 25; });
+}
+// 同じ単語のくり返し（AIの暴走）を見つける
+function looksLooped(ws, dur){
+  if(!ws.length) return false;
+  if(ws.length / Math.max(dur, 0.5) > 5) return true;         // 1秒に5語以上は多すぎる
+  let run = 1;
+  for(let i=1;i<ws.length;i++){ if(ws[i].norm === ws[i-1].norm){ if(++run >= 3) return true; } else run = 1; }
+  if(ws.length >= 8 && new Set(ws.map(w=>w.norm)).size / ws.length < 0.35) return true;
+  return false;
+}
+// それでも残ったくり返しは、2回までにけずる
+function collapseRepeats(ws){
+  const out = [];
+  for(const w of ws){
+    const n = out.length;
+    if(n >= 2 && out[n-1].norm === w.norm && out[n-2].norm === w.norm) continue;
+    out.push(w);
+  }
+  return out;
+}
+async function transcribePiece(p, x, a, b, strict){
+  const dur = (b-a)/SR;
+  const opts = { return_timestamps: "word", max_new_tokens: Math.min(440, Math.ceil(dur*7) + 16) };
+  if(strict){ opts.no_repeat_ngram_size = 4; opts.repetition_penalty = 1.2; }
+  const out = await p(x.subarray(a, b), opts);
+  const off = a/SR;
+  return (out.chunks || []).map(c => {
+    const s0 = c.timestamp[0] ?? 0, e0 = c.timestamp[1] ?? Math.min(s0+0.5, dur);
+    const s = off + Math.min(s0, dur), e = off + Math.min(Math.max(e0, s0+0.05), dur);
+    return { Word: c.text.trim(), norm: normWord(c.text), start: s, end: Math.max(e, s+0.05) };
+  }).filter(w => w.norm);
+}
+async function transcribeInPieces(p, x, F){
+  const pieces = splitPieces(F);
+  const all = [];
+  for(let n=0;n<pieces.length;n++){
+    $("status").textContent = `⏳ AIが聞き取り中…（${n+1} / ${pieces.length}）`;
+    const [fa, fb] = pieces[n];
+    const a = fa*160, b = Math.min(x.length, fb*160), dur = (b-a)/SR;
+    let ws = await transcribePiece(p, x, a, b, false);
+    if(looksLooped(ws, dur)){
+      console.warn("loop detected, retry strict", n);
+      ws = await transcribePiece(p, x, a, b, true);
+      if(looksLooped(ws, dur) && dur > 6){
+        console.warn("still looped, split in half", n);
+        const mid = a + Math.floor((b-a)/2/160)*160;
+        ws = (await transcribePiece(p, x, a, mid, true)).concat(await transcribePiece(p, x, mid, b, true));
+      }
+      ws = collapseRepeats(ws);
+    }
+    all.push(...ws);
+  }
+  return all;
 }
 
 // ---------- 原稿と聞き取り結果を照らし合わせる ----------
@@ -562,6 +649,13 @@ function align(ref, rec){
   return map;
 }
 // 合わなかった単語が、何に聞こえたか
+function similarity(a, b){
+  if(!a || !b) return 0;
+  const m = a.length, n = b.length; const d = Array.from({length:m+1}, (_,i)=>{ const r = new Array(n+1).fill(0); r[0]=i; return r; });
+  for(let j=0;j<=n;j++) d[0][j] = j;
+  for(let i=1;i<=m;i++) for(let j=1;j<=n;j++) d[i][j] = Math.min(d[i-1][j]+1, d[i][j-1]+1, d[i-1][j-1] + (a[i-1]===b[j-1]?0:1));
+  return 1 - d[m][n] / Math.max(m, n);
+}
 function heardAs(map, words){
   const heard = new Array(tokens.length).fill(null);
   let i = 0;
@@ -573,9 +667,15 @@ function heardAs(map, words){
     let nj = words.length; for(let k=i;k<tokens.length;k++) if(map[k]>=0){ nj = map[k]; break; }
     const recIdx = []; for(let j=pj+1;j<nj;j++) recIdx.push(j);
     if(!recIdx.length) continue;
-    refIdx.forEach((r, n) => {
-      const j = recIdx[Math.min(recIdx.length-1, Math.floor(n * recIdx.length / refIdx.length))];
-      heard[r] = words[j].norm;
+    // 原稿の単語と「つづりが似ている」聞き取り結果だけを、順番どおりに対応させる
+    let ptr = 0;
+    refIdx.forEach(r => {
+      let best = -1, bestSim = 0;
+      for(let q=ptr; q<Math.min(recIdx.length, ptr+4); q++){
+        const sim = similarity(tokens[r].norm, words[recIdx[q]].norm);
+        if(sim > bestSim){ bestSim = sim; best = q; }
+      }
+      if(best >= 0 && bestSim >= 0.45){ heard[r] = words[recIdx[best]].norm; ptr = best + 1; }
     });
   }
   return heard;
